@@ -18,12 +18,10 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
 {
     private const string _defaultTemplate = "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj}{NewLine}{Exception}";
 
-    private readonly Channel<Msg> _ch = Channel.CreateUnbounded<Msg>(new UnboundedChannelOptions
-    {
-        SingleReader = true,
-        SingleWriter = false,
-        AllowSynchronousContinuations = false
-    });
+    private readonly Channel<Msg> _ch;
+
+    [ThreadStatic]
+    private static SerilogCacheSink? _formatting;
 
     private readonly Task _readerTask;
     private readonly MessageTemplateTextFormatter _fmt;
@@ -57,97 +55,119 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
         _q = new Queue<Entry>(capacity.GetValueOrDefault() > 0 ? capacity!.Value : 4);
         _fmt = new MessageTemplateTextFormatter(outputTemplate, formatProvider);
 
+        // Keep commands and events in one FIFO. Never evict a command awaiting a response.
+        _ch = capacity is > 0 || byteBudget is > 0
+            ? Channel.CreateBounded<Msg>(new BoundedChannelOptions(capacity is > 0 ? Math.Min(capacity.Value, 1024) : 1024)
+            {
+                SingleReader = true,
+                FullMode = BoundedChannelFullMode.Wait
+            })
+            : Channel.CreateUnbounded<Msg>(new UnboundedChannelOptions { SingleReader = true });
         _readerTask = Task.Run(ReadLoop);
     }
 
-    /// <summary>
-    /// Performs emit for the Serilog Cache Sink.
-    /// </summary>
-    /// <param name="logEvent">log Event supplied to emit.</param>
     public void Emit(LogEvent logEvent)
     {
-        if (!_enabled.Value || IsDisposed)
+        if (!_enabled.Value || IsDisposed || ReferenceEquals(_formatting, this))
             return;
 
-        _ch.Writer.TryWrite(new LogEvt(logEvent));
+        var message = new LogEvt(logEvent);
+        if (_ch.Writer.TryWrite(message))
+            return;
+
+        try
+        {
+            _ch.Writer.WriteAsync(message).AsTask().GetAwaiter().GetResult();
+        }
+        catch (ChannelClosedException) when (IsDisposed)
+        {
+            // Disposal won the race with the producer.
+        }
     }
 
     public Task<List<string>> Snapshot()
     {
         var tcs = new TaskCompletionSource<List<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (IsDisposed)
-        {
-            tcs.SetResult([]);
-            return tcs.Task;
-        }
-
-        if (!_ch.Writer.TryWrite(new SnapshotReq(tcs)))
-            tcs.TrySetResult([]);
-
-        return tcs.Task;
+        return Enqueue(new SnapshotReq(tcs), tcs);
     }
 
     public Task<List<string>> Drain()
     {
         var tcs = new TaskCompletionSource<List<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (IsDisposed)
-        {
-            tcs.SetResult([]);
-            return tcs.Task;
-        }
-
-        if (!_ch.Writer.TryWrite(new DrainReq(tcs)))
-            tcs.TrySetResult([]);
-
-        return tcs.Task;
+        return Enqueue(new DrainReq(tcs), tcs);
     }
 
     public Task Clear()
     {
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (IsDisposed)
-        {
-            tcs.SetResult(true);
-            return tcs.Task;
-        }
-
-        if (!_ch.Writer.TryWrite(new ClearReq(tcs)))
-            tcs.TrySetResult(true);
-
-        return tcs.Task;
+        return Enqueue(new ClearReq(tcs), tcs);
     }
 
     public Task Enable()
     {
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (IsDisposed)
-        {
-            tcs.SetResult(false);
-            return tcs.Task;
-        }
-
-        if (!_ch.Writer.TryWrite(new EnableReq(tcs)))
-            tcs.TrySetResult(false);
-
-        return tcs.Task;
+        return Enqueue(new EnableReq(tcs), tcs);
     }
 
     public Task Disable()
     {
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        return Enqueue(new DisableReq(tcs), tcs);
+    }
+
+    private Task<T> Enqueue<T>(Msg message, TaskCompletionSource<T> completion) where T : new()
+    {
+        if (!IsDisposed && _ch.Writer.TryWrite(message))
+            return completion.Task;
+
+        return WaitForSpace(message, completion);
+    }
+
+    private async Task<T> WaitForSpace<T>(Msg message, TaskCompletionSource<T> completion) where T : new()
+    {
         if (IsDisposed)
+            return new T();
+
+        try
         {
-            tcs.SetResult(false);
-            return tcs.Task;
+            await _ch.Writer.WriteAsync(message).ConfigureAwait(false);
+        }
+        catch (ChannelClosedException) when (IsDisposed)
+        {
+            return new T();
         }
 
-        if (!_ch.Writer.TryWrite(new DisableReq(tcs)))
-            tcs.TrySetResult(false);
-
-        return tcs.Task;
+        return await completion.Task.ConfigureAwait(false);
     }
 
     private async Task ReadLoop()
+    {
+        try
+        {
+            await ProcessMessages().ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            _ch.Writer.TryComplete(error);
+            while (_ch.Reader.TryRead(out Msg? pending))
+                Fail(pending, error);
+            throw;
+        }
+    }
+
+    private static void Fail(Msg message, Exception error)
+    {
+        switch (message)
+        {
+            case SnapshotReq(var snapshot): snapshot.TrySetException(error); break;
+            case DrainReq(var drain): drain.TrySetException(error); break;
+            case ClearReq(var clear): clear.TrySetException(error); break;
+            case EnableReq(var enable): enable.TrySetException(error); break;
+            case DisableReq(var disable): disable.TrySetException(error); break;
+        }
+    }
+
+    private async Task ProcessMessages()
     {
         await foreach (Msg msg in _ch.Reader.ReadAllAsync()
                                      .ConfigureAwait(false))
@@ -156,10 +176,22 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
             {
                 case LogEvt(var evt):
                 {
-                    _sw.Reset();
-                    _fmt.Format(evt, _sw);
-                    string line = _sw.Finish();
-                    Append(line);
+                    SerilogCacheSink? previous = _formatting;
+                    _formatting = this;
+                    try
+                    {
+                        _sw.Reset();
+                        _fmt.Format(evt, _sw);
+                        Append(_sw.Finish());
+                    }
+                    catch (Exception error)
+                    {
+                        global::Serilog.Debugging.SelfLog.WriteLine("Cache event formatting failed: {0}", error);
+                    }
+                    finally
+                    {
+                        _formatting = previous;
+                    }
                     break;
                 }
 
@@ -253,9 +285,14 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
             return;
 
         _ch.Writer.TryComplete();
-        await _readerTask.NoSync();
-        await _sw.DisposeAsync()
-                 .NoSync();
+        try
+        {
+            await _readerTask.NoSync();
+        }
+        finally
+        {
+            await _sw.DisposeAsync().NoSync();
+        }
     }
 
     /// <summary>

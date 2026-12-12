@@ -7,6 +7,8 @@ namespace Soenneker.Serilog.Sinks.Cache.Abstract;
 
 /// <summary>
 /// A queue-backed in-memory Serilog sink with snapshot, drain, clear, and enable controls plus optional count and approximate byte limits.
+/// With either limit enabled, Emit waits when the background queue fills to preserve FIFO order.
+/// A formatting failure skips that event. Recursive events from the formatter are ignored.
 /// </summary>
 public interface ISerilogCacheSink : ILogEventSink, IAsyncDisposable, IDisposable
 {
