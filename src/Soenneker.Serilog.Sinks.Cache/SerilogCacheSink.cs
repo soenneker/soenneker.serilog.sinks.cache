@@ -18,7 +18,8 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
 {
     private const string _defaultTemplate = "{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} [{Level:u3}] {Message:lj}{NewLine}{Exception}";
 
-    private readonly Channel<Msg> _ch;
+    // Queue LogEvent instances directly alongside control messages to avoid a wrapper per event.
+    private readonly Channel<object> _ch;
 
     [ThreadStatic]
     private static SerilogCacheSink? _formatting;
@@ -57,12 +58,12 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
 
         // Keep commands and events in one FIFO. Never evict a command awaiting a response.
         _ch = capacity is > 0 || byteBudget is > 0
-            ? Channel.CreateBounded<Msg>(new BoundedChannelOptions(capacity is > 0 ? Math.Min(capacity.Value, 1024) : 1024)
+            ? Channel.CreateBounded<object>(new BoundedChannelOptions(capacity is > 0 ? Math.Min(capacity.Value, 1024) : 1024)
             {
                 SingleReader = true,
                 FullMode = BoundedChannelFullMode.Wait
             })
-            : Channel.CreateUnbounded<Msg>(new UnboundedChannelOptions { SingleReader = true });
+            : Channel.CreateUnbounded<object>(new UnboundedChannelOptions { SingleReader = true });
         _readerTask = Task.Run(ReadLoop);
     }
 
@@ -71,13 +72,12 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
         if (!_enabled.Value || IsDisposed || ReferenceEquals(_formatting, this))
             return;
 
-        var message = new LogEvt(logEvent);
-        if (_ch.Writer.TryWrite(message))
+        if (_ch.Writer.TryWrite(logEvent))
             return;
 
         try
         {
-            _ch.Writer.WriteAsync(message).AsTask().GetAwaiter().GetResult();
+            _ch.Writer.WriteAsync(logEvent).AsTask().GetAwaiter().GetResult();
         }
         catch (ChannelClosedException) when (IsDisposed)
         {
@@ -149,13 +149,13 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
         catch (Exception error)
         {
             _ch.Writer.TryComplete(error);
-            while (_ch.Reader.TryRead(out Msg? pending))
+            while (_ch.Reader.TryRead(out object? pending))
                 Fail(pending, error);
             throw;
         }
     }
 
-    private static void Fail(Msg message, Exception error)
+    private static void Fail(object message, Exception error)
     {
         switch (message)
         {
@@ -169,12 +169,12 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
 
     private async Task ProcessMessages()
     {
-        await foreach (Msg msg in _ch.Reader.ReadAllAsync()
+        await foreach (object msg in _ch.Reader.ReadAllAsync()
                                      .ConfigureAwait(false))
         {
             switch (msg)
             {
-                case LogEvt(var evt):
+                case LogEvent evt:
                 {
                     SerilogCacheSink? previous = _formatting;
                     _formatting = this;

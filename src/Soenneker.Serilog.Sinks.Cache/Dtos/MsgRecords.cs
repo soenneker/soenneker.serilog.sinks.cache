@@ -1,13 +1,10 @@
-﻿using Serilog.Events;
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using System.Threading.Tasks;
 
 namespace Soenneker.Serilog.Sinks.Cache.Dtos
 {
     // Messages handled by the single reader
     internal abstract record Msg;
-
-    internal sealed record LogEvt(LogEvent Event) : Msg;
 
     internal sealed record SnapshotReq(TaskCompletionSource<List<string>> Tcs) : Msg;
 
