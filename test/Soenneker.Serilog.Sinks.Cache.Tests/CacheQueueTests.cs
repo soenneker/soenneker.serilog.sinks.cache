@@ -34,4 +34,22 @@ public sealed class CacheQueueTests : IFormatProvider
         if (actual is not ["event 998", "event 999"] || (await sink.Snapshot()).Count != 0)
             throw new InvalidOperationException("Unexpected drain order or retained events.");
     }
+
+    [Test]
+    public async Task Count_and_byte_limits_survive_draining_and_oversized_lines()
+    {
+        await using var sink = new SerilogCacheSink(2, byteBudget: 8, outputTemplate: "{Message:lj}");
+        using var logger = new LoggerConfiguration().WriteTo.Sink(sink).CreateLogger();
+        logger.Information("ab");
+        logger.Information("cd");
+        logger.Information("e");
+        if (await sink.Drain() is not ["cd", "e"])
+            throw new InvalidOperationException();
+
+        logger.Information("xy");
+        logger.Information("oversized");
+        logger.Information("z");
+        if (await sink.Snapshot() is not ["z"])
+            throw new InvalidOperationException();
+    }
 }

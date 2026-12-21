@@ -29,7 +29,7 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
     private readonly ReusableStringWriter _sw = new();
 
     // Queue-backed cache (reader-only)
-    private readonly Queue<Entry> _q;
+    private readonly Queue<string> _q;
     private readonly int? _capacity; // null => unbounded
     private readonly long? _byteBudget; // null => no byte limit
     private long _qBytes;
@@ -53,7 +53,7 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
         _capacity = capacity;
         _byteBudget = byteBudget;
 
-        _q = new Queue<Entry>(capacity.GetValueOrDefault() > 0 ? capacity!.Value : 4);
+        _q = new Queue<string>(capacity.GetValueOrDefault() > 0 ? capacity!.Value : 4);
         _fmt = new MessageTemplateTextFormatter(outputTemplate, formatProvider);
 
         // Keep commands and events in one FIFO. Never evict a command awaiting a response.
@@ -225,48 +225,39 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
 
     private void Append(string line)
     {
-        var e = new Entry(line);
-        _q.Enqueue(e);
-        _qBytes += e.Bytes;
-
-        if (_capacity is > 0)
+        // Make room before enqueueing so the queue never grows past a positive capacity.
+        if (_capacity is > 0 && _q.Count == _capacity.Value)
         {
-            while (_q.Count > _capacity.Value)
-                EvictOne();
+            string oldest = _q.Dequeue();
+            if (_byteBudget is > 0)
+                _qBytes -= oldest.Length * 2L;
         }
 
+        _q.Enqueue(line);
         if (_byteBudget is > 0)
         {
-            while (_qBytes > _byteBudget.Value && _q.Count > 0)
-                EvictOne();
+            _qBytes += line.Length * 2L;
+            while (_qBytes > _byteBudget.Value)
+                _qBytes -= _q.Dequeue().Length * 2L;
         }
-    }
-
-    private void EvictOne()
-    {
-        Entry old = _q.Dequeue();
-        _qBytes -= old.Bytes;
     }
 
     private List<string> GetSnapshot()
     {
         var res = new List<string>(_q.Count);
-        foreach (Entry e in _q)
-            res.Add(e.Line);
+        foreach (string line in _q)
+            res.Add(line);
         return res;
     }
 
     private List<string> DrainInternal()
     {
-        var res = new List<string>(_q.Count);
-        while (_q.Count > 0)
-        {
-            Entry e = _q.Dequeue();
-            res.Add(e.Line);
-        }
+        var result = new List<string>(_q.Count);
+        while (_q.TryDequeue(out string? line))
+            result.Add(line);
 
         _qBytes = 0;
-        return res;
+        return result;
     }
 
     private void ClearInternal()
