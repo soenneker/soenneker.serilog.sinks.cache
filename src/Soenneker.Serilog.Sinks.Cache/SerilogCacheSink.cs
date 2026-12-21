@@ -182,7 +182,11 @@ public sealed class SerilogCacheSink : ISerilogCacheSink
                     {
                         _sw.Reset();
                         _fmt.Format(evt, _sw);
-                        Append(_sw.Finish());
+                        // An oversized line evicts the whole queue, including itself.
+                        if (_byteBudget is > 0 && _sw.GetStringBuilder().Length * 2L > _byteBudget.Value)
+                            ClearInternal();
+                        else
+                            Append(_sw.Finish());
                     }
                     catch (Exception error)
                     {
